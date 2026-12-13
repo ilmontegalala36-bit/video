@@ -5,7 +5,9 @@ import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 from scipy.spatial import cKDTree
+import extra as ex
 import landxml as lx
+import stake
 
 LANE = 3.65
 # مقطع حاجز نيوجرسي (إزاحة، ارتفاع)
@@ -27,7 +29,7 @@ def sections(corridor, road):
     key = road.replace(" ", "_")
     out = []
     for a in lx.find(corridor, "Alignment"):
-        if a.get("name") != key:
+        if a.get("name").replace(" ", "_") != key:
             continue
         for c in lx.find(a, "CrossSect"):
             pave, ext = {1: [], -1: []}, {1: 3.0, -1: 3.0}
@@ -46,7 +48,7 @@ def sections(corridor, road):
 
 
 @st.cache_resource(show_spinner="بيقرا الملفات ويبني الموديل، استنى شوية")
-def build(ngl_file, align_file, cor_file, road, cell):
+def build(ngl_file, align_file, cor_file, road, cell, uturns=""):
     A, C = lx.parse(align_file), lx.parse(cor_file)
     line = lx.path(lx.alignments(A)[road])
     s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))]
@@ -67,8 +69,9 @@ def build(ngl_file, align_file, cor_file, road, cell):
     done = {n.split("_-")[0] for n in tops} | {"ENTRY-02"}
     use = tops + [n for n in surfs if n not in tops and n.split("_-")[0] not in done]
 
-    tris, cols, bias, roadpts, top_pts = [], [], [], [], []
+    tris, cols, bias, roadpts, top_pts, roadpts_z = [], [], [], [], [], []
     main_key = road.replace(" ", "_").lower()
+    datum = [(n, p[f]) for n, x in surfs.items() if "DATUM" in n.upper() for p, f in [surface(x)] if len(f)]
     for name in use:
         p, f = surface(surfs[name])
         if not len(f):
@@ -88,6 +91,8 @@ def build(ngl_file, align_file, cor_file, road, cell):
                     color[j] = (150, 140, 118)
         else:
             roadpts.append(p[:, :2])
+            if name in tops:
+                roadpts_z.append(p)
         tris.append(t)
         cols.append(color)
         bias.append(np.zeros(len(t)))
@@ -108,27 +113,90 @@ def build(ngl_file, align_file, cor_file, road, cell):
         ebias.extend([pr] * 2)
 
     zc = ztop(xy)
-    for i in range(len(sta) - 1):
-        def bar(j, o, h):
-            return np.r_[xy[j] + right[j] * o, zc[j] + h]
-        for (o1, h1), (o2, h2) in zip(NJ[:-1], NJ[1:]):
-            quad(bar(i, o1, h1), bar(i + 1, o1, h1), bar(i + 1, o2, h2), bar(i, o2, h2), (205, 205, 198), -4)
+    opened = ex.openings(sec, uturns)
+    inside = lambda d: any(a - 1.5 <= d <= b + 1.5 for a, b in opened)
 
-    # علامات الحارات من حدود الأسفلت في القطاعات
+    def edge(d, side):
+        return ex.edges(sec, secsta, d, side)
+
+    # داخل الفتحة: الحارات تكمل على نفس الحد الداخلي اللي قبلها وبعدها
+    inner = {}
     for side in (1, -1):
-        for i in range(len(sta) - 1):
-            pave = section_at(sta[i])[1][side]
-            if not pave:
+        v = np.array([e[0][0] if (e := edge(d, side)) else np.nan for d in sta])
+        ok = ~np.isnan(v) & ~np.array([inside(d) for d in sta])
+        inner[side] = np.where(np.isnan(v), np.nan, np.interp(sta, sta[ok], v[ok]))
+
+    def line_quad(P, R, i, o1, o2, color, z=ztop):
+        q = np.array([P[i] + R[i] * (o1 - .09), P[i + 1] + R[i + 1] * (o2 - .09),
+                      P[i + 1] + R[i + 1] * (o2 + .09), P[i] + R[i] * (o1 + .09)])
+        quad(*np.c_[q, z(q) + 0.04], color, -6)
+
+    def barrier(i, o1, o2):
+        def bar(j, o, dx, h):
+            return np.r_[xy[j] + right[j] * (o + dx), zc[j] + h]
+        for (x1, h1), (x2, h2) in zip(NJ[:-1], NJ[1:]):
+            quad(bar(i, o1, x1, h1), bar(i + 1, o2, x1, h1), bar(i + 1, o2, x2, h2), bar(i, o1, x2, h2), (205, 205, 198), -4)
+
+    for i in range(len(sta) - 1):
+        l0, l1, r0, r1 = inner[-1][i], inner[-1][i + 1], inner[1][i], inner[1][i + 1]
+        if not (inside(sta[i]) or inside(sta[i + 1]) or np.isnan(l0 + l1 + r0 + r1)):
+            if l0 + r0 < 1.3:  # الجزيرة أضيق من حاجزين
+                barrier(i, (r0 - l0) / 2, (r1 - l1) / 2)
+            else:
+                barrier(i, .305 - l0, .305 - l1)
+                barrier(i, r0 - .305, r1 - .305)
+        for side in (1, -1):
+            a, b = edge(sta[i], side), edge(sta[i + 1], side)
+            if not a or len(a) != len(b):
                 continue
-            inner, outer = pave[0]
-            lanes = [(inner + 0.3, (245, 195, 40), False), (outer - 0.15, (245, 245, 245), False)]
-            lanes += [(o, (245, 245, 245), True) for o in np.arange(inner + 0.3 + LANE, outer - 2, LANE)]
-            for off, color, dashed in lanes:
-                if dashed and i % 4 > 0:
+            opening = inside(sta[i]) or inside(sta[i + 1])
+            for k, ((in0, out0), (in1, out1)) in enumerate(zip(a, b)):
+                if k == 0:
+                    in0, in1 = inner[side][i], inner[side][i + 1]
+                    if not opening:
+                        line_quad(xy, right, i, side * (in0 + .3), side * (in1 + .3), (245, 195, 40))
+                elif not opening:
+                    line_quad(xy, right, i, side * (in0 + .15), side * (in1 + .15), (245, 245, 245))
+                line_quad(xy, right, i, side * (out0 - .15), side * (out1 - .15), (245, 245, 245))
+                if i % 4 == 0:
+                    for off in np.arange(in0 + .3 + LANE, out0 - 2, LANE):
+                        line_quad(xy, right, i, side * off, side * off, (245, 245, 245))
+
+    # تخطيط الوصلات على حدود أسفلتها، من غير ما يعدي على أسفلت الرئيسي
+    every = np.vstack([p for p in roadpts_z] + [top])
+    zl2, zn2 = LinearNDInterpolator(every[:, :2], every[:, 2]), NearestNDInterpolator(every[:, :2], every[:, 2])
+    z2 = lambda q: np.where(np.isnan(v := zl2(q)), zn2(q), v)
+
+    def on_main(p):
+        d, j = tree.query(p)
+        side = 1 if (p - xy[j]) @ right[j] >= 0 else -1
+        e = edge(sta[j], side)
+        return bool(e) and d < e[-1][1] + .3
+
+    geo = {}
+    for name, al in lx.alignments(C).items():
+        sc = sections(C, name)
+        if name.replace(" ", "_") == road.replace(" ", "_") or len(sc) < 2:
+            continue
+        q = lx.path(al)
+        d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
+        ls = np.r_[np.arange(0, d[-1], 3.0), d[-1]]
+        P = np.c_[np.interp(ls, d, q[:, 0]), np.interp(ls, d, q[:, 1])]
+        tg = np.gradient(P, axis=0)
+        tg /= np.linalg.norm(tg, axis=1)[:, None]
+        R = np.c_[tg[:, 1], -tg[:, 0]]
+        lsta = np.array([r[0] for r in sc]) - float(al.get("staStart", 0))
+        geo[name] = (ls, P, R, sc, lsta)
+        for i in range(len(ls) - 1):
+            for side in (1, -1):
+                a, b = ex.edges(sc, lsta, ls[i], side), ex.edges(sc, lsta, ls[i + 1], side)
+                if len(a) != len(b):
                     continue
-                q = np.array([xy[j] + right[j] * side * (off + w) for j, w in
-                              ((i, -.09), (i + 1, -.09), (i + 1, .09), (i, .09))])
-                quad(*np.c_[q, ztop(q) + 0.04], color, -6)
+                for (in0, out0), (in1, out1) in zip(a, b):
+                    pairs = [(out0 - .15, out1 - .15)] + ([(in0 + .15, in1 + .15)] if in0 > .05 else [])
+                    for o0, o1 in pairs:
+                        if not on_main(P[i] + R[i] * side * o0):
+                            line_quad(P, R, i, side * o0, side * o1, (245, 245, 245), z2)
 
     # الأرض الطبيعية: شريط 400 متر حوالين الطريق
     g, _ = surface(lx.find(lx.parse(ngl_file), "Surface")[0])
@@ -189,7 +257,7 @@ def build(ngl_file, align_file, cor_file, road, cell):
         links.append(dict(name=name, at=float(sta[i[end_i]]), d=d, xyz=np.c_[q, qz]))
     links.sort(key=lambda k: k["at"])
 
-    return dict(links=links, T=T, col=col, pr=pr, mid=T.mean(1), sta=sta, xy=xy, right=right, z=zc,
+    return dict(toptri=np.vstack([p[f] for n in tops for p, f in [surface(surfs[n])] if len(f)]), geo=geo, rz=zl, rz2=zl2, open=opened, ztop=ztop, gl=gl, datum=datum, tree=tree, links=links, T=T, col=col, pr=pr, mid=T.mean(1), sta=sta, xy=xy, right=right, z=zc,
                 sec=sec, secsta=secsta, ground=len(T) - len(gt),
                 epsg=int(next((c.get("epsgCode") for c in lx.find(A, "CoordinateSystem")), None) or 32636))
 
@@ -198,7 +266,7 @@ def cars(m, d, t, speed):
     """عربيات على الحارات في الاتجاهين"""
     paints = [(225, 225, 228), (170, 35, 40), (35, 75, 140), (40, 42, 46), (190, 192, 196), (215, 160, 45)]
     tris, cols = [], []
-    for k in range(16):
+    for k in range(m.get("ncars", 16)):
         side = 1 if k % 2 else -1
         v = 17 + k % 5 * 2
         at = d - 100 + (k * 47 + side * v * t - (d - 100)) % 500
@@ -312,7 +380,16 @@ if not all(files):
     st.info("ارفع ملفات LandXML التلاتة من الشريط الجانبي.")
     st.stop()
 
-m = build(*files, "Main Road", 18.0)
+@st.cache_data
+def road_names(f):
+    al = lx.alignments(lx.parse(f))
+    return sorted(al, key=lambda n: -float(al[n].get("length", 0)))
+
+
+road = st.sidebar.selectbox("الطريق الرئيسي", road_names(files[1]))
+uturns = st.sidebar.text_input("محطات اليوتيرن (مثال 2380-2425, 4780-4825) - فاضي = تلقائي")
+m = build(*files, road, 18.0, uturns)
+st.caption("اليوتيرنات: " + "، ".join(f"{x:.0f}-{y:.0f}" for x, y in m["open"]))
 end = float(m["sta"][-1])
 a, b = st.slider("المحطات (متر)", 0.0, end, (0.0, min(1200.0, end)), 50.0)
 kmh = st.slider("سرعة الكاميرا (كم/ساعة) - أقل = فيديو أطول", 15, 120, 50, 5)
@@ -324,9 +401,17 @@ options = {f'{ln["name"]}  ({ln["at"] / 1000:.2f} كم)': ln for ln in m["links"
 chosen = st.multiselect("الوصلات اللي الكاميرا تدخلها", list(options), default=list(options))
 links = [options[k] for k in options if k in chosen and a <= options[k]["at"] <= b]
 st.caption(f"وصلات داخل المسافة المختارة: {len(links)}")
-height = st.slider("ارتفاع الكاميرا (م)", 2.0, 60.0, 6.0)
+view_mode = st.radio("المنظور", ["عادي", "السواق", "درون"], horizontal=True)
+height = st.slider("ارتفاع الكاميرا (م)", 1.2, 150.0, {"عادي": 6.0, "السواق": 1.4, "درون": 80.0}[view_mode])
 lateral = st.slider("إزاحة الكاميرا عن المحور (م، موجب = يمين)", -40.0, 40.0, 9.0)
-st.image(render(m, a, height, lateral, 0.0, speed), use_container_width=True)
+m["ncars"] = st.sidebar.slider("عدد العربيات", 0, 40, 16)
+st.sidebar.caption("الكتابة على الفيديو بالإنجليزي")
+labels = [("Project", ""), ("Owner", ""), ("Consultant", ""), ("Contractor", "")]
+texts = [(k, st.sidebar.text_input(k, v)) for k, v in labels]
+logo = st.sidebar.file_uploader("اللوجو", type=["png", "jpg"])
+info = dict(lines=[f"{k}: {v}" for k, v in texts if v], sunset=st.sidebar.checkbox("وقت الغروب"),
+            logo=Image.open(logo).convert("RGBA") if logo else None)
+st.image(ex.overlay(render(m, a, height, lateral, 0.0, speed), m, a, info), use_container_width=True)
 
 QUALITY = {"سريع (للتجربة)": (640, 368, 12, 1.0), "متوسط": (960, 544, 18, 1.5), "عالي": (1280, 720, 24, 2.0)}
 W, H, fps, ss = QUALITY[st.radio("جودة الفيديو", list(QUALITY), horizontal=True)]
@@ -336,7 +421,7 @@ if st.button("اعمل الفيديو"):
     shots = plan(m, a, b, speed, height, links, fps)
     with imageio.get_writer(path, fps=fps, codec="libx264") as out:
         for k, (d, view, label) in enumerate(shots):
-            out.append_data(np.asarray(render(m, d, height, lateral, k / fps, speed, view, label, W, H, ss)))
+            out.append_data(np.asarray(ex.overlay(render(m, d, height, lateral, k / fps, speed, view, label, W, H, ss), m, d, info)))
             bar.progress((k + 1) / len(shots), "بيتم تصوير الفيديو")
     bar.empty()
     with open(path, "rb") as fh:
@@ -344,3 +429,15 @@ if st.button("اعمل الفيديو"):
 if "video" in st.session_state:
     st.video(st.session_state.video)
     st.download_button("نزّل الفيديو MP4", st.session_state.video, "road.mp4", "video/mp4")
+
+st.header("الحصر والتوقيع والشيتات")
+qa, qb = st.slider("من محطة إلى محطة", 0.0, end, (0.0, end), 20.0, key="q")
+step = st.selectbox("المسافة بين المحطات", [20, 10, 5])
+depth = st.number_input("عمق طبقة التشغيل تحت المنسوب النهائي (م)", 0.0, 5.0, 0.0, 0.01)
+thick = {n: st.number_input(f"سمك {n} (م)", 0.0, 2.0, 0.0, 0.01) for n in ("Pave1", "Pave2", "Base", "SubBase")}
+if st.button("طلّع ملف Excel"):
+    st.session_state.xlsx = ex.excel(m, qa, qb, step, depth, thick)
+if "xlsx" in st.session_state:
+    st.download_button("نزّل الشيتات", st.session_state.xlsx, "road_sheets.xlsx")
+
+stake.ui(m)

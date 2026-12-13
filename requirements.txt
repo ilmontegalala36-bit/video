@@ -6,3 +6,4 @@ pillow
 plotly
 imageio
 imageio-ffmpeg
+openpyxl

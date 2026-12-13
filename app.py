@@ -2,7 +2,7 @@ import tempfile
 import imageio.v2 as imageio
 import numpy as np
 import streamlit as st
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 from scipy.spatial import cKDTree
 import landxml as lx
@@ -46,7 +46,7 @@ def sections(corridor, road):
 
 
 @st.cache_resource(show_spinner="بيقرا الملفات ويبني الموديل، استنى شوية")
-def build(ngl_file, align_file, cor_file, road):
+def build(ngl_file, align_file, cor_file, road, cell):
     A, C = lx.parse(align_file), lx.parse(cor_file)
     line = lx.path(lx.alignments(A)[road])
     s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1))]
@@ -114,6 +114,20 @@ def build(ngl_file, align_file, cor_file, road):
         for (o1, h1), (o2, h2) in zip(NJ[:-1], NJ[1:]):
             quad(bar(i, o1, h1), bar(i + 1, o1, h1), bar(i + 1, o2, h2), bar(i, o2, h2), (205, 205, 198), -4)
 
+    def post(a, b, w, color):
+        side = np.array([w, w, 0.0])
+        quad(a - side, a + side, b + side, b - side, color, -5)
+
+    for i in range(0, len(sta), 13):  # عمود كل حوالي 40 متر
+        base = np.r_[xy[i], zc[i] + 0.8]
+        top = base + (0, 0, 9.5)
+        post(base, top, 0.09, (112, 118, 126))
+        for k in (1, -1):
+            head = top + np.r_[right[i] * k * 2.2, 0.4]
+            quad(top, head, head - (0, 0, 0.25), top - (0, 0, 0.18), (112, 118, 126), -5)
+            quad(head, head + np.r_[right[i] * k * 0.6, 0], head + np.r_[right[i] * k * 0.6, -0.3],
+                 head - (0, 0, 0.3), (245, 240, 205), -6)
+
     # علامات الحارات من حدود الأسفلت في القطاعات
     for side in (1, -1):
         for i in range(len(sta) - 1):
@@ -133,7 +147,6 @@ def build(ngl_file, align_file, cor_file, road):
     # الأرض الطبيعية: شريط 400 متر حوالين الطريق
     g, _ = surface(lx.find(lx.parse(ngl_file), "Surface")[0])
     gl = LinearNDInterpolator(g[:, :2], g[:, 2])
-    cell = 14.0
     lo, hi = xy.min(0) - 400, xy.max(0) + 400
     X, Y = np.meshgrid(np.arange(lo[0], hi[0], cell), np.arange(lo[1], hi[1], cell))
     mid = np.c_[X.ravel(), Y.ravel()] + cell / 2
@@ -160,35 +173,137 @@ def build(ngl_file, align_file, cor_file, road):
     n[n[:, 2] < 0] *= -1
     light = np.clip(n @ np.array([0.45, -0.35, 0.82]), 0, 1)
     col = np.clip(col * (0.5 + 0.6 * light)[:, None], 0, 255).astype(np.uint8)
-    return dict(T=T, col=col, pr=pr, mid=T.mean(1), sta=sta, xy=xy, right=right, z=zc,
-                sec=sec)
+    links = []
+    for name, al in lx.alignments(A).items():
+        if name.startswith(("Alignment -", "Connected", road)):
+            continue
+        q = lx.path(al)
+        dist, i = tree.query(q[[0, -1]])
+        if dist.min() > 100:
+            continue
+        end_i = int(np.argmin(dist))
+        if end_i == 1:
+            q = q[::-1]  # ابدأ من ناحية الطريق الرئيسي
+        d = np.r_[0, np.cumsum(np.linalg.norm(np.diff(q, axis=0), axis=1))]
+        prof = lx.profiles(al)
+        if prof:
+            pr_ = next(iter(prof.values()))
+            own = d if end_i == 0 else d[-1] - d
+            qz = np.interp(own, pr_["station"], pr_["z"])
+        else:
+            qz = np.full(len(d), zc[i[end_i]])
+        links.append(dict(name=name, at=float(sta[i[end_i]]), d=d, xyz=np.c_[q, qz]))
+    links.sort(key=lambda k: k["at"])
+
+    return dict(links=links, T=T, col=col, pr=pr, mid=T.mean(1), sta=sta, xy=xy, right=right, z=zc,
+                sec=sec, ground=len(T) - len(gt),
+                epsg=int(next((c.get("epsgCode") for c in lx.find(A, "CoordinateSystem")), None) or 32636))
 
 
-def render(m, d, height, lateral, W=960, H=544):
+def cars(m, d, t, speed):
+    """عربيات على الحارات في الاتجاهين"""
+    paints = [(225, 225, 228), (170, 35, 40), (35, 75, 140), (40, 42, 46), (190, 192, 196), (215, 160, 45)]
+    tris, cols = [], []
+    for k in range(16):
+        side = 1 if k % 2 else -1
+        v = 17 + k % 5 * 2
+        at = d - 100 + (k * 47 + side * v * t - (d - 100)) % 500
+        if not 0 < at < m["sta"][-1]:
+            continue
+        pave = m["sec"][min(np.searchsorted([r[0] for r in m["sec"]], at), len(m["sec"]) - 1)][1][side]
+        if not pave:
+            continue
+        inner, outer = pave[0]
+        lanes = max(int((outer - inner - 0.3) / LANE), 1)
+        off = side * (inner + 0.3 + LANE * (k // 2 % lanes + 0.5))
+        x, y, z, rx, ry = (np.interp(at, m["sta"], v) for v in
+                           (m["xy"][:, 0], m["xy"][:, 1], m["z"], m["right"][:, 0], m["right"][:, 1]))
+        right = np.array([rx, ry, 0.0])
+        ahead = np.array([-ry, rx, 0.0])
+        center = np.array([x, y, z - 0.02 * abs(off)]) + right * off
+
+        def box(length, width, z0, z1, color, shift=0.0):
+            v = [center + ahead * (shift + a * length / 2) + right * (b * width / 2) + (0, 0, h)
+                 for h in (z0, z1) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+            for face, light in (((4, 5, 6, 7), 1.15), ((0, 1, 5, 4), 0.85), ((3, 2, 6, 7), 0.85),
+                                ((0, 3, 7, 4), 0.65), ((1, 2, 6, 5), 0.7)):
+                a, b, c, e = (v[n] for n in face)
+                tris.extend([(a, b, c), (a, c, e)])
+                cols.extend([np.clip(np.array(color) * light, 0, 255)] * 2)
+
+        box(4.6, 2.05, 0.0, 0.08, (22, 22, 25))  # ظل
+        box(4.3, 1.95, 0.15, 0.65, (25, 25, 28))  # عجل
+        box(4.5, 1.85, 0.45, 1.05, paints[k % 6])
+        box(2.4, 1.7, 1.05, 1.55, (70, 100, 125), -0.3 * side)
+        box(1.9, 1.65, 1.55, 1.65, paints[k % 6], -0.3 * side)
+    return np.array(tris).reshape(-1, 3, 3), np.array(cols).reshape(-1, 3)
+
+
+def render(m, d, height, lateral, t=0.0, speed=16.0, view=None, label="", W=960, H=544):
     def at(s, h):
         x, y, z, rx, ry = (np.interp(s, m["sta"], v) for v in
                            (m["xy"][:, 0], m["xy"][:, 1], m["z"], m["right"][:, 0], m["right"][:, 1]))
         return np.array([x + rx * lateral, y + ry * lateral, z + h])
 
-    pos, target = at(d, height), at(d + 60, 1.0)
+    pos, target = view if view else (at(d, height), at(d + 60, 1.0))
     f = (target - pos) / np.linalg.norm(target - pos)
     r = np.cross(f, [0, 0, 1])
     r /= np.linalg.norm(r)
     R = np.c_[r, np.cross(r, f), f]
-    near = np.where(((m["mid"][:, :2] - pos[:2]) ** 2).sum(1) < 700 ** 2)[0]
-    cam = (m["T"][near] - pos) @ R
+    near = np.where(((m["mid"][:, :2] - pos[:2]) ** 2).sum(1) < 800 ** 2)[0]
+    car_t, car_c = cars(m, d, t, speed)
+    tris = np.vstack([m["T"][near], car_t])
+    colors = np.vstack([m["col"][near], car_c]).astype(float)
+    prio = np.r_[m["pr"][near], np.full(len(car_t), -7.0)]
+    cam = (tris - pos) @ R
     vis = (cam[:, :, 2] > 1).all(1)
-    idx, c = near[vis], cam[vis]
+    c, colors, prio = cam[vis], colors[vis], prio[vis]
+    depth = c[:, :, 2].mean(1)
+    haze = np.array([205, 216, 226])
+    fog = np.clip((depth - 80) / 700, 0, 0.8)[:, None]
+    colors = (colors * (1 - fog) + haze * fog).astype(int)
     W2, H2 = W * 2, H * 2
     F = W2 / 2 / np.tan(np.radians(35))
     sx = W2 / 2 + F * c[:, :, 0] / c[:, :, 2]
     sy = H2 / 2 - F * c[:, :, 1] / c[:, :, 2]
-    img = Image.new("RGB", (W2, H2), (160, 200, 236))
+    horizon = int(np.clip(H2 / 2 + F * f[2] / np.hypot(f[0], f[1]), 1, H2 - 1))
+    bg = np.empty((H2, 3))
+    k = np.linspace(0, 1, horizon)[:, None]
+    bg[:horizon] = np.array([92, 148, 214]) * (1 - k) + haze * k
+    k = np.clip(np.linspace(0, 4, H2 - horizon), 0, 1)[:, None]
+    bg[horizon:] = haze * (1 - k) + np.array([188, 168, 126]) * k
+    img = Image.fromarray(np.repeat(bg[:, None].astype(np.uint8), W2, axis=1))
     draw = ImageDraw.Draw(img)
-    draw.rectangle([0, H2 / 2 + F * f[2] / np.hypot(f[0], f[1]), W2, H2], fill=(188, 168, 126))
-    for j in np.argsort(-(c[:, :, 2].mean(1) + m["pr"][idx])):
-        draw.polygon(list(zip(sx[j], sy[j])), fill=tuple(int(v) for v in m["col"][idx[j]]))
-    return img.resize((W, H), Image.LANCZOS)
+    for j in np.argsort(-(depth + prio)):
+        draw.polygon(list(zip(sx[j], sy[j])), fill=tuple(int(v) for v in colors[j]))
+    img = img.resize((W, H), Image.LANCZOS)
+    if label:
+        ImageDraw.Draw(img).text((W / 2, 30), label, anchor="mm", fill="white",
+                                 font=ImageFont.load_default(26), stroke_width=2, stroke_fill="black")
+    return img
+
+
+def plan(m, a, b, speed, height, links, fps=24):
+    """قائمة اللقطات: (محطة على الرئيسي، كاميرا حرة أو None، اسم)"""
+    step = speed / fps
+    shots, here = [], a
+    for ln in links:
+        shots += [(d, None, "") for d in np.arange(here, ln["at"], step)]
+        here = ln["at"]
+        shots += [(here, None, ln["name"])] * (2 * fps)  # وقفة
+
+        def point(s, h):
+            return np.array([np.interp(s, ln["d"], ln["xyz"][:, k]) for k in range(3)]) + (0, 0, h)
+
+        far = min(ln["d"][-1], 400.0)
+        go = np.arange(0, far, step)
+        for s in go:  # دخول
+            shots.append((here, (point(s, height), point(min(s + 40, far + 1), 1.0)), ln["name"]))
+        shots += [shots[-1]] * fps
+        for s in go[::-1]:  # رجوع
+            shots.append((here, (point(s, height), point(max(s - 40, -1), 1.0)), ln["name"] + " - back"))
+    shots += [(d, None, "") for d in np.arange(here, b, step)]
+    return shots
 
 
 st.set_page_config(page_title="موديل الطريق", layout="wide")
@@ -199,22 +314,30 @@ if not all(files):
     st.info("ارفع ملفات LandXML التلاتة من الشريط الجانبي.")
     st.stop()
 
-m = build(*files, "Main Road")
+m = build(*files, "Main Road", 14.0)
 end = float(m["sta"][-1])
 a, b = st.slider("المحطات (متر)", 0.0, end, (0.0, min(1200.0, end)), 50.0)
-seconds = st.slider("مدة الفيديو (ثانية)", 5, 60, 20)
-height = st.slider("ارتفاع الكاميرا (م)", 2.0, 60.0, 9.0)
+kmh = st.slider("سرعة الكاميرا (كم/ساعة) - أقل = فيديو أطول", 15, 120, 50, 5)
+speed = kmh / 3.6
+seconds = min((b - a) / speed, 180.0)
+st.caption(f"مدة الفيديو: {seconds:.0f} ثانية (بحد أقصى 180)")
+b = a + speed * seconds
+options = {f'{ln["name"]}  ({ln["at"] / 1000:.2f} كم)': ln for ln in m["links"]}
+chosen = st.multiselect("الوصلات اللي الكاميرا تدخلها", list(options), default=list(options))
+links = [options[k] for k in options if k in chosen and a <= options[k]["at"] <= b]
+st.caption(f"وصلات داخل المسافة المختارة: {len(links)}")
+height = st.slider("ارتفاع الكاميرا (م)", 2.0, 60.0, 6.0)
 lateral = st.slider("إزاحة الكاميرا عن المحور (م، موجب = يمين)", -40.0, 40.0, 9.0)
-st.image(render(m, a, height, lateral), use_container_width=True)
+st.image(render(m, a, height, lateral, 0.0, speed), use_container_width=True)
 
 if st.button("اعمل الفيديو"):
     path = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
     bar = st.progress(0.0, "بيتم تصوير الفيديو")
-    frames = seconds * 24
+    shots = plan(m, a, b, speed, height, links)
     with imageio.get_writer(path, fps=24, codec="libx264") as out:
-        for k, d in enumerate(np.linspace(a, b, frames)):
-            out.append_data(np.asarray(render(m, d, height, lateral)))
-            bar.progress((k + 1) / frames, "بيتم تصوير الفيديو")
+        for k, (d, view, label) in enumerate(shots):
+            out.append_data(np.asarray(render(m, d, height, lateral, k / 24, speed, view, label)))
+            bar.progress((k + 1) / len(shots), "بيتم تصوير الفيديو")
     bar.empty()
     with open(path, "rb") as fh:
         st.session_state.video = fh.read()

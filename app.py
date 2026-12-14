@@ -7,6 +7,7 @@ from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 from scipy.spatial import cKDTree
 import extra as ex
 import landxml as lx
+import scene
 import stake
 
 LANE = 3.65
@@ -70,6 +71,15 @@ def build(ngl_file, align_file, cor_file, road, cell, uturns=""):
     use = tops + [n for n in surfs if n not in tops and n.split("_-")[0] not in done]
 
     tris, cols, bias, roadpts, top_pts, roadpts_z = [], [], [], [], [], []
+    norm = lambda n: "".join(ch for ch in n.lower() if ch.isalnum())
+    found = "، ".join(surfs) or "مفيش"
+    if not tops:
+        raise ValueError(f"ملف الكوريدور (الخانة التالتة) مفيهوش سطح Top. الأسطح الموجودة: {found}")
+    main_tops = [n for n in tops if norm(n).startswith(norm(road))]
+    if not main_tops:
+        raise ValueError(f"الطريق المختار '{road}' مالوش سطح Top. اختار طريق تاني من القايمة. الأسطح الموجودة: {found}")
+    if not sec:
+        raise ValueError(f"مفيش قطاعات للطريق '{road}' في ملف الكوريدور.")
     main_key = road.replace(" ", "_").lower()
     datum = [(n, p[f]) for n, x in surfs.items() if "DATUM" in n.upper() for p, f in [surface(x)] if len(f)]
     for name in use:
@@ -80,7 +90,7 @@ def build(ngl_file, align_file, cor_file, road, cell, uturns=""):
         n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
         flat = np.abs(n[:, 2]) / (np.linalg.norm(n, axis=1) + 1e-9) > 0.99
         color = np.where(flat[:, None], (62, 64, 70), (176, 148, 104))
-        if name.lower().startswith(main_key):
+        if name in main_tops:
             top_pts.append(p)
             mid = t[:, :, :2].mean(1)
             i = tree.query(mid)[1]
@@ -139,7 +149,8 @@ def build(ngl_file, align_file, cor_file, road, cell, uturns=""):
 
     for i in range(len(sta) - 1):
         l0, l1, r0, r1 = inner[-1][i], inner[-1][i + 1], inner[1][i], inner[1][i + 1]
-        if not (inside(sta[i]) or inside(sta[i + 1]) or np.isnan(l0 + l1 + r0 + r1)):
+        bow = any(abs(sta[i] - (a + b) / 2) < 46 for a, b in opened)
+        if not (bow or inside(sta[i]) or inside(sta[i + 1]) or np.isnan(l0 + l1 + r0 + r1)):
             if l0 + r0 < 1.3:  # الجزيرة أضيق من حاجزين
                 barrier(i, (r0 - l0) / 2, (r1 - l1) / 2)
             else:
@@ -214,6 +225,8 @@ def build(ngl_file, align_file, cor_file, road, cell, uturns=""):
     base = np.c_[X.ravel(), Y.ravel()][keep]
     corners = base[:, None] + np.array([(0, 0), (cell, 0), (cell, cell), (0, cell)])
     z = gl(corners)
+    if cell < 18:  # مع الصورة: البحر والأماكن اللي مالهاش مناسيب تبقى مسطحة
+        z = np.nan_to_num(z)
     ok = ~np.isnan(z).any(1)
     V = np.dstack([corners[ok], z[ok]])
     gt = np.vstack([V[:, [0, 1, 2]], V[:, [0, 2, 3]]])
@@ -257,7 +270,7 @@ def build(ngl_file, align_file, cor_file, road, cell, uturns=""):
         links.append(dict(name=name, at=float(sta[i[end_i]]), d=d, xyz=np.c_[q, qz]))
     links.sort(key=lambda k: k["at"])
 
-    return dict(toptri=np.vstack([p[f] for n in tops for p, f in [surface(surfs[n])] if len(f)]), geo=geo, rz=zl, rz2=zl2, open=opened, ztop=ztop, gl=gl, datum=datum, tree=tree, links=links, T=T, col=col, pr=pr, mid=T.mean(1), sta=sta, xy=xy, right=right, z=zc,
+    return dict(toptri=np.vstack([p[f] for n in tops for p, f in [surface(surfs[n])] if len(f)]), ng=len(gt), geo=geo, rz=zl, rz2=zl2, open=opened, ztop=ztop, gl=gl, datum=datum, tree=tree, links=links, T=T, col=col, pr=pr, mid=T.mean(1), sta=sta, xy=xy, right=right, z=zc,
                 sec=sec, secsta=secsta, ground=len(T) - len(gt),
                 epsg=int(next((c.get("epsgCode") for c in lx.find(A, "CoordinateSystem")), None) or 32636))
 
@@ -302,6 +315,10 @@ def cars(m, d, t, speed):
 
 
 def render(m, d, height, lateral, t=0.0, speed=16.0, view=None, label="", W=960, H=544, ss=2.0):
+    tun = scene.TUNNEL[0] - 10 < d < scene.TUNNEL[1] + 5 and height < 30
+    if tun:  # الكاميرا تعدي جوه الفتحة
+        height, lateral = min(height, 4.5), (-21.0 if lateral < 0 else 21.0)
+
     def at(s, h):
         x, y, z, rx, ry = (np.interp(s, m["sta"], v) for v in
                            (m["xy"][:, 0], m["xy"][:, 1], m["z"], m["right"][:, 0], m["right"][:, 1]))
@@ -313,6 +330,8 @@ def render(m, d, height, lateral, t=0.0, speed=16.0, view=None, label="", W=960,
     r /= np.linalg.norm(r)
     R = np.c_[r, np.cross(r, f), f]
     near = np.where(((m["mid"][:, :2] - pos[:2]) ** 2).sum(1) < 650 ** 2)[0]
+    if tun and scene.TUNNEL[0] <= d <= scene.TUNNEL[1]:
+        near = near[~m["hide"][near]]
     car_t, car_c = cars(m, d, t, speed)
     tris = np.vstack([m["T"][near], car_t])
     colors = np.vstack([m["col"][near], car_c]).astype(float)
@@ -342,6 +361,7 @@ def render(m, d, height, lateral, t=0.0, speed=16.0, view=None, label="", W=960,
     on = on[np.argsort(-(depth + prio)[on])]
     for pts, color in zip(np.dstack([sx[on], sy[on]]).reshape(-1, 6).tolist(), colors[on].tolist()):
         draw.polygon(pts, fill=tuple(color))
+    scene.draw_signs(img, m, pos, R, F)
     img = img.resize((W, H), Image.BOX)
     if label:
         ImageDraw.Draw(img).text((W / 2, 30), label, anchor="mm", fill="white",
@@ -386,9 +406,23 @@ def road_names(f):
     return sorted(al, key=lambda n: -float(al[n].get("length", 0)))
 
 
-road = st.sidebar.selectbox("الطريق الرئيسي", road_names(files[1]))
+@st.cache_data
+def top_names(f):
+    return ["".join(c for c in x.get("name", "").lower() if c.isalnum())
+            for x in lx.find(lx.parse(f), "Surface") if "TOP" in x.get("name", "").upper()]
+
+
+norm = lambda n: "".join(c for c in n.lower() if c.isalnum())
+names = sorted(road_names(files[1]), key=lambda n: not any(t.startswith(norm(n)) for t in top_names(files[2])))
+road = st.sidebar.selectbox("الطريق الرئيسي", names)
 uturns = st.sidebar.text_input("محطات اليوتيرن (مثال 2380-2425, 4780-4825) - فاضي = تلقائي")
-m = build(*files, road, 18.0, uturns)
+try:
+    sat = st.sidebar.file_uploader("صورة القمر الصناعي", type=["jpg", "png"])
+    jgw = st.sidebar.file_uploader("ملف الإحداثيات JGW", type=["jgw", "pgw"])
+    m = scene.add(build(*files, road, 14.0 if sat and jgw else 18.0, uturns), sat, jgw)
+except ValueError as err:
+    st.error(str(err))
+    st.stop()
 st.caption("اليوتيرنات: " + "، ".join(f"{x:.0f}-{y:.0f}" for x, y in m["open"]))
 end = float(m["sta"][-1])
 a, b = st.slider("المحطات (متر)", 0.0, end, (0.0, min(1200.0, end)), 50.0)
@@ -404,7 +438,7 @@ st.caption(f"وصلات داخل المسافة المختارة: {len(links)}")
 view_mode = st.radio("المنظور", ["عادي", "السواق", "درون"], horizontal=True)
 height = st.slider("ارتفاع الكاميرا (م)", 1.2, 150.0, {"عادي": 6.0, "السواق": 1.4, "درون": 80.0}[view_mode])
 lateral = st.slider("إزاحة الكاميرا عن المحور (م، موجب = يمين)", -40.0, 40.0, 9.0)
-m["ncars"] = st.sidebar.slider("عدد العربيات", 0, 40, 16)
+m["ncars"] = st.sidebar.slider("عدد العربيات", 0, 40, 6)
 st.sidebar.caption("الكتابة على الفيديو بالإنجليزي")
 labels = [("Project", ""), ("Owner", ""), ("Consultant", ""), ("Contractor", "")]
 texts = [(k, st.sidebar.text_input(k, v)) for k, v in labels]

@@ -336,9 +336,10 @@ def render(m, d, height, lateral, t=0.0, speed=16.0, view=None, label="", W=960,
     tris = np.vstack([m["T"][near], car_t])
     colors = np.vstack([m["col"][near], car_c]).astype(float)
     prio = np.r_[m["pr"][near], np.full(len(car_t), -7.0)]
+    layer = np.r_[m["layer"][near], np.full(len(car_t), 2)]  # 0 الطريق والأرض، 1 اليوتيرن، 2 العربيات
     cam = (tris - pos) @ R
     vis = (cam[:, :, 2] > 1).all(1)
-    c, colors, prio = cam[vis], colors[vis], prio[vis]
+    c, colors, prio, layer = cam[vis], colors[vis], prio[vis], layer[vis]
     depth = c[:, :, 2].mean(1)
     haze = np.array([205, 216, 226])
     fog = np.clip((depth - 80) / 700, 0, 0.8)[:, None]
@@ -358,7 +359,7 @@ def render(m, d, height, lateral, t=0.0, speed=16.0, view=None, label="", W=960,
     w_, h_ = np.ptp(sx, axis=1), np.ptp(sy, axis=1)
     on = np.where((sx.max(1) >= 0) & (sx.min(1) <= W2) & (sy.max(1) >= 0) & (sy.min(1) <= H2)
                   & ((w_ > 0.8) | (h_ > 0.8)))[0]  # استبعد اللي برة الشاشة أو صغير جدا
-    on = on[np.argsort(-(depth + prio)[on])]
+    on = on[np.lexsort((-(depth + prio)[on], layer[on]))]  # الطبقة الأول، وجواها الأبعد يترسم الأول
     for pts, color in zip(np.dstack([sx[on], sy[on]]).reshape(-1, 6).tolist(), colors[on].tolist()):
         draw.polygon(pts, fill=tuple(color))
     scene.draw_signs(img, m, pos, R, F)

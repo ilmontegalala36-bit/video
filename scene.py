@@ -4,19 +4,21 @@ from PIL import Image, ImageDraw, ImageFont
 
 from extra import edges
 
+UTURN = "U-TURN"
 TUNNEL, CLEAR = (7350.0, 7550.0), 6.5
 CONC, ASPH, DIRT, CURB, SAND = (172, 170, 164), (62, 64, 70), (170, 140, 100), (240, 240, 235), (196, 174, 128)
 
 
 def add(m, image=None, jgw=None):
     m = dict(m)
-    T, C, P, H = [], [], [], []
+    T, C, P, H, L = [], [], [], [], []
 
-    def quad(a, b, c, d, color, pr=0.0, hide=False):
+    def quad(a, b, c, d, color, pr=0.0, hide=False, layer=0):
         T.extend([(a, b, c), (a, c, d)])
         C.extend([color] * 2)
         P.extend([pr] * 2)
         H.extend([hide] * 2)
+        L.extend([layer] * 2)
 
     def pt(d, o, z=None):
         x, y, rx, ry = (np.interp(d, m["sta"], v) for v in (m["xy"][:, 0], m["xy"][:, 1], m["right"][:, 0], m["right"][:, 1]))
@@ -73,24 +75,42 @@ def add(m, image=None, jgw=None):
                 low = z + CLEAR if max(abs(u), abs(v)) <= w + .1 else z
                 quad(pt(d, u, low), pt(d, v, low), top[j + 1], top[j], CONC, -1)
 
-    # ---------- فيونكة اليوتيرن (شكل للعرض فقط) ----------
+    # ---------- اليوتيرن: فتحة عادية في الجزيرة الوسطية (شكل للعرض فقط) ----------
+    # بتترسم في طبقة 1: فوق سطح التصميم الأصلي وتحت العربيات
+    def inner_edge(d, side):
+        e = edges(m["sec"], m["secsta"], d, side)
+        return float(e[0][0]) if e else 0.0
+
+    WHITE = (245, 245, 245)
     for lo, hi in m["open"]:
-        c = (lo + hi) / 2
-        cuts = np.linspace(c - 48, c + 48, 17)
-        for a, b in zip(cuts[:-1], cuts[1:]):
-            for u, v in ((-11.6, -4), (-4, 4), (4, 11.6)):
-                quad(pt(a, u), pt(b, u), pt(b, v), pt(a, v), DIRT, -6.5)
-        t = np.linspace(0, 1, 36)[:, None]
-        ctrl = np.array([(-40, 12), (8, 14), (8, -14), (-40, -12)])
-        path = (1 - t) ** 3 * ctrl[0] + 3 * (1 - t) ** 2 * t * ctrl[1] + 3 * (1 - t) * t ** 2 * ctrl[2] + t ** 3 * ctrl[3]
-        for sign in (1, -1):
-            q = path * sign + (c, 0)
-            n = np.gradient(q, axis=0)
-            n = np.c_[-n[:, 1], n[:, 0]] / np.linalg.norm(n, axis=1)[:, None]
-            for i in range(len(q) - 1):
-                for u, v, color, pr in ((-3.5, 3.5, ASPH, -7), (-3.7, -3.4, CURB, -7.3), (3.4, 3.7, CURB, -7.3)):
-                    quad(pt(*(q[i] + n[i] * u)), pt(*(q[i + 1] + n[i + 1] * u)),
-                         pt(*(q[i + 1] + n[i + 1] * v)), pt(*(q[i] + n[i] * v)), color, pr)
+        wl, wr = (max(inner_edge(lo - 8, s), .65) for s in (-1, 1))  # عرض الجزيرة يمين وشمال
+        R = min(6.0, wl + wr)  # نصف قطر تدوير ركن الجزيرة
+
+        def fillet(s):  # العمق اللي الأسفلت بيدخله في ركن الجزيرة قبل الفتحة وبعدها
+            k = np.clip(s, 0, R)
+            return R - np.sqrt(max(R * R - k * k, 0.0))
+
+        ss = np.r_[np.linspace(lo - R, lo, 9)[:-1], np.arange(lo, hi, 2.0), np.linspace(hi, hi + R, 9)]
+        for a, b in zip(ss[:-1], ss[1:]):
+            mid = (a + b) / 2
+            if mid < lo:
+                depth = lambda s: R - np.sqrt(max(R * R - (R - (lo - s)) ** 2, 0.0)) if lo - R <= s else 0.0
+            elif mid > hi:
+                depth = lambda s: R - np.sqrt(max(R * R - (R - (s - hi)) ** 2, 0.0)) if s <= hi + R else 0.0
+            else:
+                depth = lambda s: R
+            da, db = depth(a), depth(b)
+            # الأسفلت من حافة الأسفلت الأصلية ناحية الجزيرة بعمق الفتحة (كامل جوه الفتحة)
+            full = min(da, db) >= R - 1e-6
+            for side, w in ((1, wr), (-1, wl)):
+                o_in = side * (w - min(max(da, db), w) if not full else 0.0)
+                oa = side * (w - da) if not full else 0.0
+                ob = side * (w - db) if not full else 0.0
+                quad(pt(a, side * (w + .3)), pt(b, side * (w + .3)), pt(b, ob), pt(a, oa), ASPH, -7, layer=1)
+        # خط فاصل متقطع على حدود الفتحة (حافة الحارة الداخلية)
+        for side, w in ((1, wr), (-1, wl)):
+            for a in np.arange(lo, hi - 1.5, 6.0):
+                quad(pt(a, side * (w + .15)), pt(a + 3, side * (w + .15)), pt(a + 3, side * (w - .05)), pt(a, side * (w - .05)), WHITE, -7.3, layer=1)
 
     # ---------- اللوحات: أول الطريق وكل 1 كم ----------
     m["signs"] = []
@@ -99,6 +119,13 @@ def add(m, image=None, jgw=None):
             e = edges(m["sec"], m["secsta"], d, s)
             if e:
                 m["signs"].append((pt(d, s * (e[-1][1] + 4)), name))
+
+    # لوحة يوتيرن قبل كل فتحة بـ 100 متر، لكل اتجاه على ناحيته
+    for lo, hi in m["open"]:
+        for s, d in ((1, lo - 100), (-1, hi + 100)):
+            e = edges(m["sec"], m["secsta"], d, s) if 0 < d < m["sta"][-1] else None
+            if e:
+                m["signs"].append((pt(d, s * (e[-1][1] + 4)), UTURN))
 
     ng = m["ng"]
     base_T, col = m["T"], m["col"].copy()
@@ -114,6 +141,7 @@ def add(m, image=None, jgw=None):
     m["col"] = np.vstack([col, new_C])
     m["pr"] = np.r_[m["pr"], P]
     m["hide"] = np.r_[np.arange(len(base_T)) >= len(base_T) - ng, hide]
+    m["layer"] = np.r_[np.zeros(len(base_T), int), L]
     return m
 
 
@@ -121,6 +149,15 @@ def sign_image(name):
     im = Image.new("RGB", (600, 280), (10, 80, 170))
     g = ImageDraw.Draw(im)
     g.rectangle((8, 8, 591, 271), outline="white", width=10)
+    if name == UTURN:  # سهم لفة للخلف + الكلمة بالعربي والإنجليزي
+        g.line([(130, 230), (130, 110)], fill="white", width=26)
+        g.arc((130, 60, 270, 160), 180, 360, fill="white", width=26)
+        g.line([(270, 110), (270, 200)], fill="white", width=26)
+        g.polygon([(225, 190), (315, 190), (270, 245)], fill="white")
+        font = ImageFont.truetype("sign.ttf", 90)
+        g.text((440, 95), "يوتيرن", font=font, anchor="mm", fill="white")
+        g.text((440, 195), "U-TURN", font=ImageFont.truetype("sign.ttf", 64), anchor="mm", fill="white")
+        return im
     for y, s, size in ((80, "اتجاه", 80), (190, name, 120)):
         g.text((300, y), s, font=ImageFont.truetype("sign.ttf", size), anchor="mm", fill="white")
     return im

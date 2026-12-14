@@ -275,7 +275,7 @@ def build(ngl_file, align_file, cor_file, road, cell, uturns=""):
                 epsg=int(next((c.get("epsgCode") for c in lx.find(A, "CoordinateSystem")), None) or 32636))
 
 
-def cars(m, d, t, speed):
+def cars(m, d, t, speed, in_tunnel=False):
     """عربيات على الحارات في الاتجاهين"""
     paints = [(225, 225, 228), (170, 35, 40), (35, 75, 140), (40, 42, 46), (190, 192, 196), (215, 160, 45)]
     tris, cols = [], []
@@ -285,6 +285,8 @@ def cars(m, d, t, speed):
         at = d - 100 + (k * 47 + side * v * t - (d - 100)) % 500
         if not 0 < at < m["sta"][-1]:
             continue
+        if not in_tunnel and scene.TUNNEL[0] - 5 <= at <= scene.TUNNEL[1] + 5:
+            continue  # من بره النفق مفيش عربيات تظهر فوقه
         pave = m["sec"][min(np.searchsorted(m["secsta"], at), len(m["sec"]) - 1)][1][side]
         if not pave:
             continue
@@ -315,9 +317,16 @@ def cars(m, d, t, speed):
 
 
 def render(m, d, height, lateral, t=0.0, speed=16.0, view=None, label="", W=960, H=544, ss=2.0):
-    tun = scene.TUNNEL[0] - 10 < d < scene.TUNNEL[1] + 5 and height < 30
-    if tun:  # الكاميرا تعدي جوه الفتحة
-        height, lateral = min(height, 4.5), (-21.0 if lateral < 0 else 21.0)
+    t0, t1 = scene.TUNNEL
+    tun = t0 - 60 < d < t1 + 60 and height < 30 and view is None
+    if tun:  # الكاميرا تدخل النفق على نص حارة الاتجاه اللي هي فيه، وبالتدريج من 60 متر قبله
+        side = -1 if lateral < 0 else 1
+        e = ex.edges(m["sec"], m["secsta"], float(np.clip(d, t0, t1)), side)
+        lane = side * (float(np.mean(e[0])) if e else 10.0)
+        k = float(np.clip(1 - max(t0 - d, d - t1, 0.0) / 60.0, 0, 1))
+        k = k * k * (3 - 2 * k)
+        height, lateral = height + (min(height, 4.5) - height) * k, lateral + (lane - lateral) * k
+    inside = tun and t0 <= d <= t1
 
     def at(s, h):
         x, y, z, rx, ry = (np.interp(s, m["sta"], v) for v in
@@ -330,16 +339,33 @@ def render(m, d, height, lateral, t=0.0, speed=16.0, view=None, label="", W=960,
     r /= np.linalg.norm(r)
     R = np.c_[r, np.cross(r, f), f]
     near = np.where(((m["mid"][:, :2] - pos[:2]) ** 2).sum(1) < 650 ** 2)[0]
-    if tun and scene.TUNNEL[0] <= d <= scene.TUNNEL[1]:
+    if inside:
         near = near[~m["hide"][near]]
-    car_t, car_c = cars(m, d, t, speed)
+    car_t, car_c = cars(m, d, t, speed, inside)
     tris = np.vstack([m["T"][near], car_t])
     colors = np.vstack([m["col"][near], car_c]).astype(float)
     prio = np.r_[m["pr"][near], np.full(len(car_t), -7.0)]
     layer = np.r_[m["layer"][near], np.full(len(car_t), 2)]  # 0 الطريق والأرض، 1 اليوتيرن، 2 العربيات
     cam = (tris - pos) @ R
-    vis = (cam[:, :, 2] > 1).all(1)
+    NEAR = 1.0
+    ok = cam[:, :, 2] > NEAR
+    vis = ok.all(1)
+    # المثلثات اللي بتعدي على مستوى الكاميرا بتتقص بدل ما تتشال (عشان الحيطان والسقف جنب الكاميرا ماتختفيش)
+    ex_c, ex_col, ex_pr, ex_ly = [], [], [], []
+    for i in np.where(ok.any(1) & ~vis)[0]:
+        poly = []
+        for a, b in zip(cam[i], np.roll(cam[i], -1, axis=0)):
+            if a[2] > NEAR:
+                poly.append(a)
+            if (a[2] > NEAR) != (b[2] > NEAR):
+                poly.append(a + (b - a) * (NEAR - a[2]) / (b[2] - a[2]))
+        for j in range(1, len(poly) - 1):
+            ex_c.append([poly[0], poly[j], poly[j + 1]])
+            ex_col.append(colors[i]); ex_pr.append(prio[i]); ex_ly.append(layer[i])
     c, colors, prio, layer = cam[vis], colors[vis], prio[vis], layer[vis]
+    if ex_c:
+        c = np.vstack([c, np.array(ex_c)])
+        colors, prio, layer = np.vstack([colors, ex_col]), np.r_[prio, ex_pr], np.r_[layer, ex_ly]
     depth = c[:, :, 2].mean(1)
     haze = np.array([205, 216, 226])
     fog = np.clip((depth - 80) / 700, 0, 0.8)[:, None]

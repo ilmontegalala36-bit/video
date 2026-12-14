@@ -5,20 +5,21 @@ from PIL import Image, ImageDraw, ImageFont
 from extra import edges
 
 UTURN = "U-TURN"
-TUNNEL, CLEAR = (7350.0, 7550.0), 6.5
+TUNNEL, CLEAR = (7450.0, 7500.0), 6.5  # بداية ونهاية النفق (محطة)، والارتفاع الحر
 CONC, ASPH, DIRT, CURB, SAND = (172, 170, 164), (62, 64, 70), (170, 140, 100), (240, 240, 235), (196, 174, 128)
 
 
 def add(m, image=None, jgw=None):
     m = dict(m)
-    T, C, P, H, L = [], [], [], [], []
+    T, C, P, H, L, K = [], [], [], [], [], []
 
-    def quad(a, b, c, d, color, pr=0.0, hide=False, layer=0):
+    def quad(a, b, c, d, color, pr=0.0, hide=False, layer=0, keep=False):
         T.extend([(a, b, c), (a, c, d)])
         C.extend([color] * 2)
         P.extend([pr] * 2)
         H.extend([hide] * 2)
         L.extend([layer] * 2)
+        K.extend([keep] * 2)
 
     def pt(d, o, z=None):
         x, y, rx, ry = (np.interp(d, m["sta"], v) for v in (m["xy"][:, 0], m["xy"][:, 1], m["right"][:, 0], m["right"][:, 1]))
@@ -69,6 +70,39 @@ def add(m, image=None, jgw=None):
                 for o in (-21, 21):
                     h = z0 + CLEAR - .1
                     quad(pt(a, o - .5, h), pt(a + 2, o - .5, h), pt(a + 2, o + .5, h), pt(a, o + .5, h), (255, 245, 190), -2)
+        # طريق أسفلت عمودي على النفق بيعدي من فوقه
+        cd = (t0 + t1) / 2
+        w_c, z_c, offs_c, top_c = S[len(S) // 2]
+        hw, zs = offs_c[-1], np.array([p[2] for p in top_c])
+        xs = np.linspace(-hw - 40, hw + 40, 61)
+
+        def road_z(o):
+            if abs(o) <= hw:
+                return float(np.interp(o, offs_c, zs)) + .15
+            g = float(m["gl"](pt(cd, o, 0)[None, :2])[0])
+            edge_z = zs[-1] if o > 0 else zs[0]
+            g = g if g == g else edge_z
+            t = min((abs(o) - hw) / 25.0, 1.0)  # نزول تدريجي من فوق النفق للأرض الطبيعية
+            return edge_z * (1 - t) + g * t + .15
+
+        RW = (t1 - t0) / 2  # الطريق بعرض النفق (طوله على المحور)، اتجاهين وبينهم نيوجرسي
+        WH = (245, 245, 245)
+        NJP = [(-.305, 0), (-.305, .075), (-.18, .33), (-.075, .81), (.075, .81), (.18, .33), (.305, .075), (.305, 0)]
+        for o0, o1 in zip(xs[:-1], xs[1:]):
+            z0, z1 = road_z(o0), road_z(o1)
+            quad(pt(cd - RW, o0, z0), pt(cd + RW, o0, z0), pt(cd + RW, o1, z1), pt(cd - RW, o1, z1), ASPH, -1.5, True, keep=True)
+            for sd in (-1, 1):  # خطوط الحدود الخارجية
+                quad(pt(cd + sd * (RW - .45), o0, z0 + .03), pt(cd + sd * (RW - .15), o0, z0 + .03),
+                     pt(cd + sd * (RW - .15), o1, z1 + .03), pt(cd + sd * (RW - .45), o1, z1 + .03), WH, -2.5, True, keep=True)
+                for off in np.arange(.31 + 3.65, RW - 1.5, 3.65):  # فواصل الحارات
+                    if int(o0 // 2.4) % 2 == 0:
+                        o1d = min(o1, o0 + 2.4)
+                        zz1 = road_z(o1d)
+                        quad(pt(cd + sd * (off - .1), o0, z0 + .03), pt(cd + sd * (off + .1), o0, z0 + .03),
+                             pt(cd + sd * (off + .1), o1d, zz1 + .03), pt(cd + sd * (off - .1), o1d, zz1 + .03), WH, -2.5, True, keep=True)
+            for (x1, h1), (x2, h2) in zip(NJP[:-1], NJP[1:]):  # النيوجرسي في النص
+                quad(pt(cd + x1, o0, z0 + h1), pt(cd + x1, o1, z1 + h1), pt(cd + x2, o1, z1 + h2), pt(cd + x2, o0, z0 + h2),
+                     (205, 205, 198), -3.0, True, keep=True)
         for d, (w, z, offs, top) in ((t0, S[0]), (t1, S[-1])):  # الواجهتين
             for j in range(len(top) - 1):
                 u, v = offs[j], offs[j + 1]
@@ -123,7 +157,8 @@ def add(m, image=None, jgw=None):
     # لوحة يوتيرن قبل كل فتحة بـ 100 متر، لكل اتجاه على ناحيته
     for lo, hi in m["open"]:
         for s, d in ((1, lo - 100), (-1, hi + 100)):
-            e = edges(m["sec"], m["secsta"], d, s) if 0 < d < m["sta"][-1] else None
+            near_tunnel = TUNNEL[0] - 200 <= d <= TUNNEL[1] + 200  # مفيش لوحة يوتيرن قرب النفق
+            e = edges(m["sec"], m["secsta"], d, s) if 0 < d < m["sta"][-1] and not near_tunnel else None
             if e:
                 m["signs"].append((pt(d, s * (e[-1][1] + 4)), UTURN))
 
@@ -134,8 +169,9 @@ def add(m, image=None, jgw=None):
     new_T = np.array(T, float)
     new_C = np.array(C, float)
     hide = np.array(H)
-    if paint and hide.any():
-        new_C[hide] = paint(new_T[hide].mean(1)[:, :2])
+    keep = np.array(K, bool)
+    if paint and (hide & ~keep).any():
+        new_C[hide & ~keep] = paint(new_T[hide & ~keep].mean(1)[:, :2])
     m["T"] = np.vstack([base_T, new_T])
     m["mid"] = m["T"].mean(1)
     m["col"] = np.vstack([col, new_C])
